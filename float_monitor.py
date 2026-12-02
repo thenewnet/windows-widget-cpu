@@ -364,12 +364,25 @@ def fmt_reset(dt: datetime | None, short: bool = False) -> str:
         txt = f"{days[local.weekday()]} {local.strftime('%H:%M')}"
     if short:
         return txt
+    left = fmt_left(dt)
+    return f"{txt} ({left})" if left else txt
+
+
+def fmt_left(dt: datetime | None) -> str:
+    """Thời gian còn lại tới lúc reset, vd 'còn 3h20p', 'còn 3 ngày 5h'."""
+    if dt is None:
+        return ""
     secs = int((dt - datetime.now(timezone.utc)).total_seconds())
     if secs <= 0:
-        return txt
-    h, m = divmod(secs // 60, 60)
-    left = f"{h // 24}d{h % 24}h" if h >= 24 else (f"{h}h{m:02d}" if h else f"{m}m")
-    return f"{txt} (còn {left})"
+        return "sắp reset"
+    mins = (secs + 59) // 60          # làm tròn lên để không hiện 'còn 0p'
+    d, rem = divmod(mins, 24 * 60)
+    h, m = divmod(rem, 60)
+    if d:
+        return f"còn {d} ngày {h}h" if h else f"còn {d} ngày"
+    if h:
+        return f"còn {h}h{m:02d}p"
+    return f"còn {m}p"
 
 
 # --------------------------------------------------------------------------- #
@@ -605,6 +618,7 @@ class MonitorWidget(QWidget):
     GAP = 16           # khoảng cách giữa các vòng
     MARGIN = 18        # lề panel
     FOOTER = 30        # chiều cao dải network/nhiệt độ
+    SUB = 12           # dòng thời gian còn lại dưới vòng Claude
 
     def __init__(self, cfg: dict):
         super().__init__()
@@ -679,6 +693,8 @@ class MonitorWidget(QWidget):
             height = self.MARGIN * 2 + ring
 
         height += self._footer_height()  # dải network (+ nhiệt độ)
+        if self._claude_on():
+            height += self.SUB          # dòng "còn ..." dưới vòng Claude
 
         self.resize(width, height)
 
@@ -1044,7 +1060,6 @@ class MonitorWidget(QWidget):
             return
         self.claude.maybe_refresh()
         snap = self.claude.snapshot()
-        changed = snap != self._claude
         self._claude = snap
         for g in self.gauges:
             if g.key not in CLAUDE_KEYS:
@@ -1059,8 +1074,7 @@ class MonitorWidget(QWidget):
                 g.center_text = "--"
                 g.suffix = ""
         self.setToolTip(self._claude_tooltip())
-        if changed:
-            self.update()
+        self.update()   # đếm ngược "còn ..." thay đổi theo thời gian
 
     def _claude_tooltip(self) -> str:
         s = self._claude
@@ -1121,10 +1135,30 @@ class MonitorWidget(QWidget):
             else:
                 x = self.MARGIN + i * (ring + self.GAP)
                 y = self.MARGIN
-            self._draw_ring(p, g, QRectF(x, y, ring, ring))
+            box = QRectF(x, y, ring, ring)
+            self._draw_ring(p, g, box)
+            if g.key in CLAUDE_KEYS:
+                self._draw_countdown(p, g, box)
 
         self._draw_footer(p)
         p.end()
+
+    def _draw_countdown(self, p: QPainter, g: Gauge, box: QRectF) -> None:
+        """Vẽ 'còn 3h20p' / 'còn 3 ngày' ngay dưới vòng 5H / 7D."""
+        win = self._claude.get(
+            "five_hour" if g.key == "claude5h" else "seven_day")
+        text = fmt_left(win["resets_at"]) if win else ""
+        if not text:
+            return
+        font = QFont("Segoe UI", 8, QFont.DemiBold)
+        p.setFont(font)
+        col = g.current_color()
+        p.setPen(QColor(col.red(), col.green(), col.blue(), 235))
+        w = box.width() + self.GAP          # cho phép tràn nhẹ sang khe hở
+        p.drawText(
+            QRectF(box.center().x() - w / 2, box.bottom() - 4, w, self.SUB + 4),
+            Qt.AlignHCenter | Qt.AlignVCenter, text,
+        )
 
     def _draw_panel(self, p: QPainter, rect: QRectF) -> None:
         alpha = int(self.cfg["panel_opacity"] * 255)
