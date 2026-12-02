@@ -25,7 +25,8 @@ vòng sáng chuyển màu đỏ khi tải cao, hiệu ứng chạy mượt.
 - 🌐 Dải **tốc độ mạng** lên/xuống theo thời gian thực
 - 🌡️ **Nhiệt độ** CPU (nếu cảm biến hỗ trợ) hoặc GPU
 - 🤖 **Usage Claude (Pro/Max)**: 2 vòng **5H** (cửa sổ 5 giờ) và **7D** (tuần)
-  hiển thị % đã dùng, kèm giờ reset ở dải dưới; rê chuột để xem chi tiết
+  hiển thị % đã dùng, ngay dưới mỗi vòng có thời gian còn lại tới lúc reset
+  (vd "còn 3h20p", "còn 3 ngày"), giờ reset ở dải dưới; rê chuột để xem chi tiết
   (cả hạn mức riêng Opus/Sonnet nếu có)
 - 🪟 Cửa sổ **trong suốt, không viền, luôn nổi trên cùng**
 - 🎨 **Tùy chọn màu sắc**: 6 bảng màu dựng sẵn (Cyber, Aurora, Sunset, Matrix,
