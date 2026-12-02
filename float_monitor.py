@@ -17,7 +17,11 @@ import ctypes
 import os
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
 
 try:
     import psutil
@@ -91,7 +95,13 @@ GAUGE_SPECS = [
     ("ram", "RAM"),
     ("disk", "DISK"),
     ("gpu", "GPU"),
+    ("claude5h", "5H"),     # Claude usage: cửa sổ 5 giờ
+    ("claude7d", "7D"),     # Claude usage: cửa sổ 7 ngày (tuần)
 ]
+CLAUDE_KEYS = ("claude5h", "claude7d")
+
+# Màu mặc định cho 2 vòng Claude (cam đất kiểu Claude) - dùng khi theme không định nghĩa
+CLAUDE_COLORS = {"claude5h": "#E8875B", "claude7d": "#D4A27F"}
 
 # Bảng màu chủ đề dựng sẵn: mỗi theme gán màu cho từng chỉ số + "net" (accent)
 THEMES = {
@@ -130,6 +140,7 @@ DEFAULT_CONFIG = {
     "disk_mode": "usage",      # usage = dung lượng đã dùng | activity = hoạt động I/O
     "ram_mode": "percent",     # percent = % | used = dung lượng đang dùng (GB/MB)
     "gpu_enabled": True,       # bật/tắt đọc GPU qua nvidia-smi
+    "claude_enabled": None,    # None = tự bật nếu tìm thấy đăng nhập Claude Code
     "theme": "cyber",          # tên theme dựng sẵn, hoặc "custom"
     "colors": dict(THEMES["cyber"]),  # màu thực tế đang dùng cho từng chỉ số
 }
@@ -208,6 +219,157 @@ class _WindowsDiskPerf:
             return None
         active = 100.0 - val.doubleValue
         return max(0.0, min(100.0, active))
+
+
+# --------------------------------------------------------------------------- #
+#  Usage của Claude (gói Pro/Max): cửa sổ 5 giờ và 7 ngày
+#  Dùng đúng nguồn mà lệnh /usage của Claude Code dùng: endpoint OAuth usage,
+#  xác thực bằng access token Claude Code lưu ở ~/.claude/.credentials.json.
+#  Widget CHỈ ĐỌC token, không tự làm mới (refresh) để không đụng tới phiên
+#  đăng nhập của Claude Code; Claude Code tự làm mới token khi bạn dùng nó.
+# --------------------------------------------------------------------------- #
+class ClaudeUsage:
+    URL = "https://api.anthropic.com/api/oauth/usage"
+    INTERVAL = 180          # giây giữa 2 lần gọi (tránh bị giới hạn tần suất)
+    BACKOFF_MAX = 1800
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: dict = {"status": "loading"}
+        self._next_at = 0.0
+        self._backoff = self.INTERVAL
+        self._busy = False
+
+    # -- Đường dẫn file đăng nhập ----------------------------------------- #
+    @staticmethod
+    def credentials_path() -> str:
+        base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(
+            os.path.expanduser("~"), ".claude")
+        return os.path.join(base, ".credentials.json")
+
+    @classmethod
+    def credentials_exist(cls) -> bool:
+        return os.path.isfile(cls.credentials_path())
+
+    @classmethod
+    def _read_token(cls) -> tuple[str | None, str | None]:
+        """Trả về (token, lỗi)."""
+        try:
+            with open(cls.credentials_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return None, "Chưa đăng nhập Claude Code"
+        except (OSError, ValueError):
+            return None, "Không đọc được file đăng nhập"
+        oauth = data.get("claudeAiOauth") or {}
+        token = oauth.get("accessToken")
+        if not token:
+            return None, "Chưa đăng nhập Claude Code"
+        exp = oauth.get("expiresAt")
+        if isinstance(exp, (int, float)) and exp / 1000 < time.time():
+            return None, "Token hết hạn - mở Claude Code"
+        return token, None
+
+    # -- Gọi API (chạy ở luồng nền) --------------------------------------- #
+    @staticmethod
+    def _parse_window(raw) -> dict | None:
+        if not isinstance(raw, dict) or raw.get("utilization") is None:
+            return None
+        resets = None
+        if raw.get("resets_at"):
+            try:
+                resets = datetime.fromisoformat(
+                    str(raw["resets_at"]).replace("Z", "+00:00"))
+                if resets.tzinfo is None:
+                    resets = resets.replace(tzinfo=timezone.utc)
+            except ValueError:
+                resets = None
+        return {"pct": float(raw["utilization"]), "resets_at": resets}
+
+    def _fetch(self) -> None:
+        token, err = self._read_token()
+        state: dict
+        if err:
+            state = {"status": "error", "error": err}
+        else:
+            req = urllib.request.Request(self.URL, headers={
+                "Authorization": f"Bearer {token}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "Accept": "application/json",
+                "User-Agent": "FloatMonitor",
+            })
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                state = {
+                    "status": "ok",
+                    "five_hour": self._parse_window(data.get("five_hour")),
+                    "seven_day": self._parse_window(data.get("seven_day")),
+                    "seven_day_opus": self._parse_window(
+                        data.get("seven_day_opus")),
+                    "seven_day_sonnet": self._parse_window(
+                        data.get("seven_day_sonnet")),
+                    "updated": time.time(),
+                }
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403):
+                    msg = "Token hết hạn - mở Claude Code"
+                elif e.code == 429:
+                    msg = "Bị giới hạn tần suất, thử lại sau"
+                else:
+                    msg = f"Lỗi API {e.code}"
+                state = {"status": "error", "error": msg}
+            except Exception:
+                state = {"status": "error", "error": "Không kết nối được"}
+
+        with self._lock:
+            if state["status"] == "ok":
+                self._backoff = self.INTERVAL
+                self._state = state
+            else:
+                # Giữ số liệu cũ (nếu có) và kèm thông báo lỗi
+                prev = self._state if self._state.get("status") in (
+                    "ok", "stale") else None
+                if prev:
+                    state = dict(prev, status="stale", error=state["error"])
+                self._state = state
+                self._backoff = min(self._backoff * 2, self.BACKOFF_MAX)
+            self._next_at = time.monotonic() + self._backoff
+            self._busy = False
+
+    # -- API cho UI -------------------------------------------------------- #
+    def maybe_refresh(self, force: bool = False) -> None:
+        """Gọi mỗi giây từ UI; chỉ bắn request khi tới hạn (không chặn UI)."""
+        with self._lock:
+            if self._busy or (not force and time.monotonic() < self._next_at):
+                return
+            self._busy = True
+        threading.Thread(target=self._fetch, daemon=True).start()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(self._state)
+
+
+def fmt_reset(dt: datetime | None, short: bool = False) -> str:
+    """Định dạng giờ reset theo giờ máy, vd '14:30' hoặc 'T5 09:00'."""
+    if dt is None:
+        return "—"
+    local = dt.astimezone()
+    now = datetime.now().astimezone()
+    days = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
+    if local.date() == now.date():
+        txt = local.strftime("%H:%M")
+    else:
+        txt = f"{days[local.weekday()]} {local.strftime('%H:%M')}"
+    if short:
+        return txt
+    secs = int((dt - datetime.now(timezone.utc)).total_seconds())
+    if secs <= 0:
+        return txt
+    h, m = divmod(secs // 60, 60)
+    left = f"{h // 24}d{h % 24}h" if h >= 24 else (f"{h}h{m:02d}" if h else f"{m}m")
+    return f"{txt} (còn {left})"
 
 
 # --------------------------------------------------------------------------- #
@@ -452,6 +614,13 @@ class MonitorWidget(QWidget):
         self._data = {}
         self._has_temp = False   # có cảm biến nhiệt độ hay không (dành chỗ footer)
 
+        # Usage Claude: lần đầu chạy tự bật nếu máy đã đăng nhập Claude Code
+        if cfg.get("claude_enabled") is None:
+            cfg["claude_enabled"] = ClaudeUsage.credentials_exist()
+            save_config(cfg)
+        self.claude = ClaudeUsage()
+        self._claude: dict = {}
+
         self._build_gauges()
 
         self._init_window()
@@ -476,7 +645,12 @@ class MonitorWidget(QWidget):
         for key, label in GAUGE_SPECS:
             if key == "gpu" and not show_gpu:
                 continue
+            if key in CLAUDE_KEYS and not self._claude_on():
+                continue
             self.gauges.append(Gauge(key, label, self._color_for(key)))
+
+    def _claude_on(self) -> bool:
+        return bool(self.cfg.get("claude_enabled"))
 
     # -- Thiết lập cửa sổ --------------------------------------------------- #
     def _init_window(self) -> None:
@@ -564,6 +738,8 @@ class MonitorWidget(QWidget):
         for key, label in GAUGE_SPECS:
             if key == "gpu" and not self.metrics.gpu_available:
                 continue
+            if key in CLAUDE_KEYS:
+                label = f"Claude {label}"
             a = QAction(f"Tùy chỉnh màu {label}…", color_menu)
             a.triggered.connect(lambda _=False, k=key: self._pick_color(k))
             color_menu.addAction(a)
@@ -611,6 +787,15 @@ class MonitorWidget(QWidget):
         self.act_gpu.setChecked(self.cfg.get("gpu_enabled", True))
         self.act_gpu.triggered.connect(self._toggle_gpu)
 
+        self.act_claude = QAction("Hiển thị usage Claude (5h / tuần)", self,
+                                  checkable=True)
+        self.act_claude.setChecked(self._claude_on())
+        self.act_claude.triggered.connect(self._toggle_claude)
+
+        self.act_claude_refresh = QAction("Làm mới usage Claude", self)
+        self.act_claude_refresh.triggered.connect(
+            lambda: self.claude.maybe_refresh(force=True))
+
         self.act_autostart = QAction("Khởi động cùng Windows", self, checkable=True)
         self.act_autostart.setChecked(self._is_autostart())
         self.act_autostart.triggered.connect(self._toggle_autostart)
@@ -629,6 +814,8 @@ class MonitorWidget(QWidget):
         self.menu.addMenu(color_menu)
         self.menu.addSeparator()
         self.menu.addAction(self.act_gpu)
+        self.menu.addAction(self.act_claude)
+        self.menu.addAction(self.act_claude_refresh)
         self.menu.addAction(self.act_autostart)
         self.menu.addSeparator()
         self.menu.addAction(act_quit)
@@ -695,10 +882,19 @@ class MonitorWidget(QWidget):
         self.update()
         save_config(self.cfg)
 
+    def _toggle_claude(self) -> None:
+        self.cfg["claude_enabled"] = self.act_claude.isChecked()
+        self._build_gauges()           # thêm/bớt 2 vòng 5H / 7D
+        self._layout_window()
+        self._poll()
+        self.update()
+        save_config(self.cfg)
+
     # -- Màu sắc ------------------------------------------------------------ #
     def _color_for(self, key: str) -> str:
         colors = self.cfg.get("colors") or {}
-        return colors.get(key) or THEMES["cyber"].get(key, "#00E5FF")
+        return (colors.get(key) or THEMES["cyber"].get(key)
+                or CLAUDE_COLORS.get(key, "#00E5FF"))
 
     def _accent_color(self, alpha: int = 255) -> QColor:
         c = QColor(self._color_for("net"))
@@ -834,9 +1030,57 @@ class MonitorWidget(QWidget):
                 g.set_target(self._data.get("ram", 0.0))
                 self._apply_ram_text(g)
                 continue
+            if g.key in CLAUDE_KEYS:
+                continue
             val = self._data.get(g.key)
             if val is not None:
                 g.set_target(val)
+        self._poll_claude()
+
+    def _poll_claude(self) -> None:
+        if not self._claude_on():
+            self._claude = {}
+            self.setToolTip("")
+            return
+        self.claude.maybe_refresh()
+        snap = self.claude.snapshot()
+        changed = snap != self._claude
+        self._claude = snap
+        for g in self.gauges:
+            if g.key not in CLAUDE_KEYS:
+                continue
+            win = snap.get("five_hour" if g.key == "claude5h" else "seven_day")
+            if win:
+                g.set_target(win["pct"])
+                g.center_text = None
+                g.suffix = "%"
+            else:
+                g.set_target(0)
+                g.center_text = "--"
+                g.suffix = ""
+        self.setToolTip(self._claude_tooltip())
+        if changed:
+            self.update()
+
+    def _claude_tooltip(self) -> str:
+        s = self._claude
+        lines = ["Claude usage"]
+        names = [("five_hour", "5 giờ"), ("seven_day", "Tuần (7 ngày)"),
+                 ("seven_day_opus", "Tuần - Opus"),
+                 ("seven_day_sonnet", "Tuần - Sonnet")]
+        for key, name in names:
+            w = s.get(key)
+            if w:
+                lines.append(f"{name}: {w['pct']:.0f}% · reset "
+                             f"{fmt_reset(w['resets_at'])}")
+        if s.get("updated"):
+            lines.append("Cập nhật lúc "
+                         + datetime.fromtimestamp(s["updated"]).strftime("%H:%M:%S"))
+        if s.get("error"):
+            lines.append("⚠ " + s["error"])
+        elif s.get("status") == "loading":
+            lines.append("Đang tải…")
+        return "\n".join(lines)
 
     def _apply_ram_text(self, g: "Gauge") -> None:
         """Đặt số hiển thị cho vòng RAM theo chế độ % hoặc dung lượng thực."""
@@ -984,10 +1228,25 @@ class MonitorWidget(QWidget):
         return self._data.get("gpu_temp"), "GPU"
 
     def _footer_height(self) -> int:
+        claude = self._claude_on()
         if self.cfg["layout"] == "vertical":
             lines = 2 + (1 if self._has_temp else 0)  # ↓, ↑ (+ nhiệt độ)
+            lines += 2 if claude else 0               # reset 5H, reset 7D
             return 10 + lines * 16
-        return self.FOOTER
+        return self.FOOTER + (18 if claude else 0)
+
+    def _claude_rows(self) -> list[str]:
+        """Dòng chữ thông tin reset của Claude cho footer."""
+        s = self._claude
+        five, week = s.get("five_hour"), s.get("seven_day")
+        if not five and not week:
+            if s.get("error"):
+                return [f"Claude: {s['error']}"]
+            return ["Claude: đang tải…"]
+        return [
+            "5H ↻ " + fmt_reset(five["resets_at"] if five else None),
+            "7D ↻ " + fmt_reset(week["resets_at"] if week else None),
+        ]
 
     def _footer_font(self, p: QPainter) -> QFont:
         font = QFont("Consolas", 9)
@@ -1021,6 +1280,17 @@ class MonitorWidget(QWidget):
             rows = [(f"↓ {down}", accent), (f"↑ {up}", accent)]
             if temp is not None:
                 rows.append((f"{temp_lbl} {int(round(temp))}°C", tcol))
+            if self._claude_on():
+                ccol = QColor(self._color_for("claude5h"))
+                crow = self._claude_rows()
+                if len(crow) == 2:   # bản rút gọn cho cột hẹp: chỉ giờ reset
+                    s = self._claude
+                    crow = [
+                        f"{k} ↻ " + fmt_reset((s.get(w) or {}).get("resets_at"),
+                                              short=True)
+                        for k, w in (("5H", "five_hour"), ("7D", "seven_day"))
+                    ]
+                rows += [(t, ccol) for t in crow][:2]
             for i, (text, col) in enumerate(rows):
                 p.setPen(col)
                 p.drawText(
@@ -1028,7 +1298,16 @@ class MonitorWidget(QWidget):
                     Qt.AlignHCenter | Qt.AlignVCenter, text,
                 )
         else:
-            # Ngang: network bên trái, nhiệt độ bên phải
+            # Ngang: network bên trái, nhiệt độ bên phải (+ dòng Claude bên dưới)
+            if self._claude_on():
+                fh -= 18
+                stale = " ⚠" if self._claude.get("status") == "stale" else ""
+                p.setPen(QColor(self._color_for("claude5h")))
+                p.drawText(
+                    QRectF(rect.left(), y + 4 + fh - 6, rect.width(), 18),
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    "   ".join(self._claude_rows()) + stale,
+                )
             p.setPen(accent)
             p.drawText(
                 QRectF(rect.left(), y + 4, rect.width() * 0.62, fh - 6),

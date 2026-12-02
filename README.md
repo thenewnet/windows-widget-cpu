@@ -24,6 +24,9 @@ vòng sáng chuyển màu đỏ khi tải cao, hiệu ứng chạy mượt.
   (GB/MB)** — đổi trong menu chuột phải
 - 🌐 Dải **tốc độ mạng** lên/xuống theo thời gian thực
 - 🌡️ **Nhiệt độ** CPU (nếu cảm biến hỗ trợ) hoặc GPU
+- 🤖 **Usage Claude (Pro/Max)**: 2 vòng **5H** (cửa sổ 5 giờ) và **7D** (tuần)
+  hiển thị % đã dùng, kèm giờ reset ở dải dưới; rê chuột để xem chi tiết
+  (cả hạn mức riêng Opus/Sonnet nếu có)
 - 🪟 Cửa sổ **trong suốt, không viền, luôn nổi trên cùng**
 - 🎨 **Tùy chọn màu sắc**: 6 bảng màu dựng sẵn (Cyber, Aurora, Sunset, Matrix,
   Ice, Magma) hoặc **tự chọn màu riêng cho từng chỉ số**
@@ -140,6 +143,20 @@ Chuột phải → **Khởi động cùng Windows** (bật/tắt). Khi bật, wi
 lần đăng nhập (đăng ký ở `HKCU\...\Run`, không cần quyền admin).
 
 ## Ghi chú
+
+### Usage Claude (5 giờ / tuần)
+
+- Widget đọc **access token đăng nhập của Claude Code** trong
+  `%USERPROFILE%\.claude\.credentials.json` (hoặc `CLAUDE_CONFIG_DIR`) rồi gọi
+  cùng API mà lệnh `/usage` của Claude Code dùng. Không cần nhập thêm API key.
+- Lần đầu chạy, tính năng tự bật nếu máy đã đăng nhập Claude Code; bật/tắt
+  trong menu chuột phải → **Hiển thị usage Claude (5h / tuần)**.
+- Số liệu làm mới mỗi 3 phút (menu → **Làm mới usage Claude** để cập nhật ngay).
+- Widget **chỉ đọc** token, không tự làm mới token để không làm hỏng phiên đăng
+  nhập của Claude Code. Nếu thấy *"Token hết hạn - mở Claude Code"*, chỉ cần mở
+  Claude Code (chạy `claude`) một lần là token được làm mới.
+- Đây là API nội bộ, chưa được Anthropic công bố chính thức, nên có thể thay
+  đổi trong tương lai.
 
 - **Disk** mặc định hiển thị phần trăm **dung lượng đã dùng**. Bạn có thể đổi
   sang phần trăm **hoạt động I/O** trong menu chuột phải → **Ổ cứng**.
